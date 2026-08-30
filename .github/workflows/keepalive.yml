@@ -18,7 +18,6 @@ jobs:
             https://ksmdaryl-openwebui.hf.space/
             https://ksmdaryl-open-terminal.hf.space/
             https://ksmdaryl-google-workspace-mcp.hf.space/
-            https://manchabt-hf-docling-serve.hf.space/
         run: |
           while IFS= read -r url; do
             [ -z "$url" ] && continue
