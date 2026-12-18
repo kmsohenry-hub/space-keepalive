@@ -2,8 +2,8 @@ name: Lightning AI Dynamic Keep-Alive
 
 on:
   schedule:
-    # Runs every 5 minutes (well below Lightning AI's ~10 min idle sleep threshold)
-    - cron: "*/5 * * * *"
+    # Offset fallback cron (primary 5-min trigger is Cloudflare Worker lightning-keepalive-cron)
+    - cron: "2-59/15 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -13,7 +13,7 @@ concurrency:
 jobs:
   keepalive:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 6
 
     steps:
       - name: Checkout repository
@@ -24,14 +24,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install lightning-sdk (only if LIGHTNING_API_KEY is configured)
+      - name: Install lightning-sdk (when wake credentials are configured)
         env:
+          LIGHTNING_LOGIN_JSON: ${{ secrets.LIGHTNING_LOGIN_JSON }}
           LIGHTNING_API_KEY: ${{ secrets.LIGHTNING_API_KEY }}
         run: |
-          if [ -n "$LIGHTNING_API_KEY" ]; then
+          if [ -n "$LIGHTNING_LOGIN_JSON" ] || [ -n "$LIGHTNING_API_KEY" ]; then
             pip install --quiet lightning-sdk
           else
-            echo "LIGHTNING_API_KEY not set; skipping lightning-sdk install."
+            echo "No wake credential set; skipping lightning-sdk install."
           fi
 
       - name: Run dynamic Lightning AI keep-alive probe
@@ -40,5 +41,20 @@ jobs:
           LIGHTNING_STUDIO_ID: ${{ secrets.LIGHTNING_STUDIO_ID }}
           LIGHTNING_STUDIO_NAME: ${{ secrets.LIGHTNING_STUDIO_NAME }}
           LIGHTNING_TEAMSPACE: ${{ secrets.LIGHTNING_TEAMSPACE }}
+          LIGHTNING_LOGIN_JSON: ${{ secrets.LIGHTNING_LOGIN_JSON }}
           LIGHTNING_API_KEY: ${{ secrets.LIGHTNING_API_KEY }}
         run: python3 scripts/lightning_keepalive.py
+
+      - name: Persist rotated Lightning OAuth session
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GH_SECRETS_TOKEN }}
+        run: |
+          if [ -f "$RUNNER_TEMP/updated_login.b64" ]; then
+            if [ -n "$GH_TOKEN" ]; then
+              gh secret set LIGHTNING_LOGIN_JSON --repo "${{ github.repository }}" < "$RUNNER_TEMP/updated_login.b64"
+              echo "Saved refreshed LIGHTNING_LOGIN_JSON secret."
+            else
+              echo "::warning::Lightning OAuth token was refreshed, but GH_SECRETS_TOKEN is not set to persist it."
+            fi
+          fi

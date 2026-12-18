@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Dynamic keep-alive & health check for a Lightning AI Studio.
+"""Dynamic keep-alive & self-healing wake loop for a Lightning AI Studio.
 
-Designed to stay well below the Lightning AI idle auto-sleep threshold (~10 min)
-with organic jitter, SSH heartbeat activity, service self-healing (Hermes gateway
-+ Cloudflare tunnel), dynamic URL discovery, and optional free-CPU wake-up via
-`LIGHTNING_API_KEY` (Service Account key).
+Fast path (Studio already running):
+  SSH heartbeat -> verify/self-heal Hermes + cloudflared -> dynamic HTTP probe.
+  Avoids touching OAuth tokens while the Studio is healthy.
 
-All sensitive identifiers and live tunnel URLs are kept masked in stdout/summary
-so logs remain safe even in a public repository.
+Auto-wake path (after Lightning AI's 4-hour free-tier stop):
+  Uses dedicated human OAuth session (`LIGHTNING_LOGIN_JSON`, base64) so free
+  Machine.CPU + private Studio ownership work without 403/400 errors. Falls back
+  to `LIGHTNING_API_KEY` if no login JSON is configured. When `lightning-sdk`
+  rotates the refresh token on disk, writes the updated base64 payload to
+  `$RUNNER_TEMP/updated_login.b64` so the workflow persists it back to Secrets.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 import random
 import subprocess
@@ -46,32 +51,102 @@ def _write_summary(lines: list[str]) -> None:
         fh.write("\n".join(lines) + "\n")
 
 
-def _ensure_studio_awake_via_sdk() -> str:
-    """Optionally wake the Studio on free Machine.CPU if LIGHTNING_API_KEY is configured."""
-    api_key = (os.environ.get("LIGHTNING_API_KEY") or "").strip()
+def _prepare_login_file() -> tuple[Path | None, str | None]:
+    """Decode LIGHTNING_LOGIN_JSON (base64 or raw JSON) into a 0600 file."""
+    raw = (os.environ.get("LIGHTNING_LOGIN_JSON") or "").strip()
+    if not raw:
+        return None, None
+
+    if raw.startswith("{"):
+        decoded = raw.encode("utf-8")
+    else:
+        decoded = base64.b64decode(raw)
+
+    base_dir = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+    login_path = base_dir / "lightning_login.json"
+    login_path.write_bytes(decoded)
+    login_path.chmod(0o600)
+    os.environ["LIGHTNING_LOGIN_PATH"] = str(login_path)
+    # Dedicated human OAuth session takes precedence over Service Account key
+    os.environ.pop("LIGHTNING_API_KEY", None)
+    return login_path, hashlib.sha256(decoded).hexdigest()
+
+
+def _export_updated_login(login_path: Path | None, initial_sha: str | None) -> bool:
+    """If lightning-sdk refreshed login.json, stage updated base64 for secret persistence."""
+    if not login_path or not login_path.is_file():
+        return False
+    current = login_path.read_bytes()
+    if hashlib.sha256(current).hexdigest() == initial_sha:
+        return False
+    out_dir = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+    out_file = out_dir / "updated_login.b64"
+    out_file.write_text(base64.b64encode(current).decode("ascii"), encoding="utf-8")
+    out_file.chmod(0o600)
+    _log("OAuth login.json was refreshed; staged updated token for GitHub Secret persistence.")
+    return True
+
+
+def _wake_studio_via_sdk() -> tuple[bool, str]:
+    """Wake the Studio on free Machine.CPU with retry and status wait (up to 150s)."""
     studio_name = (os.environ.get("LIGHTNING_STUDIO_NAME") or "").strip()
     teamspace = (os.environ.get("LIGHTNING_TEAMSPACE") or "").strip()
-    if not (api_key and studio_name and teamspace):
-        return "skipped (no LIGHTNING_API_KEY configured)"
+    has_login = bool((os.environ.get("LIGHTNING_LOGIN_JSON") or "").strip())
+    has_api_key = bool((os.environ.get("LIGHTNING_API_KEY") or "").strip())
 
+    if not (studio_name and teamspace and (has_login or has_api_key)):
+        return False, "skipped (missing LIGHTNING_LOGIN_JSON / LIGHTNING_API_KEY or studio info)"
+
+    login_path, initial_sha = _prepare_login_file()
     try:
         from lightning_sdk import Machine, Studio  # type: ignore[import-not-found]
     except ImportError:
-        return "skipped (lightning-sdk not installed)"
+        return False, "error (lightning-sdk not installed)"
 
-    studio = Studio(name=studio_name, teamspace=teamspace)
-    status = str(getattr(studio, "status", "unknown"))
-    _log(f"SDK studio status: {status}")
-    if "running" not in status.lower():
-        _log("Studio is not running; waking on free Machine.CPU...")
-        studio.start(machine=Machine.CPU)
-        studio.refresh()
-        return f"woken -> {studio.status}"
-    return f"already {status}"
+    try:
+        studio = Studio(name=studio_name, teamspace=teamspace)
+        status = str(getattr(studio, "status", "unknown"))
+        _log(f"SDK studio status: {status}")
+
+        if "running" not in status.lower():
+            last_err: Exception | None = None
+            for attempt in (1, 2):
+                try:
+                    _log(f"Waking Studio on free Machine.CPU (attempt {attempt}/2)...")
+                    studio.start(machine=Machine.CPU)
+                    last_err = None
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    _log(f"start() attempt {attempt}/2 raised {type(exc).__name__}: {exc}")
+                    if attempt == 1:
+                        time.sleep(5)
+                        try:
+                            studio.refresh()
+                            if "running" in str(getattr(studio, "status", "")).lower():
+                                last_err = None
+                                break
+                        except Exception:
+                            pass
+            if last_err is not None:
+                return False, f"start_failed ({type(last_err).__name__}: {last_err})"
+
+        deadline = time.time() + 150.0
+        while time.time() < deadline:
+            studio.refresh()
+            status = str(getattr(studio, "status", "unknown"))
+            if "running" in status.lower():
+                return True, f"woken -> {status}"
+            time.sleep(5)
+        return False, f"wake_timeout (last status={status})"
+    except Exception as exc:
+        return False, f"sdk_error ({type(exc).__name__}: {exc})"
+    finally:
+        _export_updated_login(login_path, initial_sha)
 
 
 def _ssh_heartbeat_and_discover(studio_id: str, ssh_key_pem: str) -> tuple[bool, str | None, str]:
-    """Send a lightweight dynamic heartbeat via SSH, ensure Hermes is up, and return its URL."""
+    """Send a lightweight dynamic heartbeat via SSH, self-heal Hermes, and read live URL."""
     with tempfile.TemporaryDirectory() as tmpdir:
         key_path = Path(tmpdir) / "id_ed25519"
         key_path.write_text(ssh_key_pem.strip() + "\n", encoding="utf-8")
@@ -130,16 +205,21 @@ fi
             remote,
             "bash -s",
         ]
-        proc = subprocess.run(
-            cmd,
-            input=remote_script,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=remote_script,
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False, None, "ssh_timeout"
+
         if proc.returncode != 0:
-            return False, None, f"ssh_exit_{proc.returncode}"
+            err_hint = (proc.stderr or "").strip().splitlines()[-1:] or [""]
+            return False, None, f"ssh_exit_{proc.returncode}:{err_hint[0][:80]}"
 
         meta = "ok"
         discovered_url: str | None = None
@@ -152,7 +232,7 @@ fi
 
 
 def _ping_http(url: str) -> str:
-    """Send a dynamic HTTPS probe to the discovered tunnel endpoint without leaking the URL."""
+    """Send a dynamic HTTPS probe to the discovered endpoint without leaking the URL."""
     path = random.choice(PROBE_PATHS)
     nonce = f"{int(time.time())}-{random.randint(1000, 9999)}"
     parsed = urllib.parse.urlsplit(url)
@@ -169,43 +249,48 @@ def _ping_http(url: str) -> str:
         with urllib.request.urlopen(req, timeout=20) as resp:
             return f"HTTP {resp.status} ({path})"
     except urllib.error.HTTPError as exc:
-        # 302 / 401 / 404 still confirm both tunnel and Hermes gateway are alive
         return f"HTTP {exc.code} ({path})"
     except Exception as exc:
         return f"HTTP error ({type(exc).__name__})"
 
 
 def main() -> int:
-    # Dynamic pre-probe jitter (3s - 35s) keeps timing organic while staying well under idle sleep
-    jitter_s = round(random.uniform(3.0, 35.0), 1)
-    _log(f"Applying dynamic jitter: {jitter_s}s")
-    time.sleep(jitter_s)
-
-    sdk_result = _ensure_studio_awake_via_sdk()
-    _log(f"SDK check: {sdk_result}")
-
+    # 1. Fail-fast secret validation before jitter
     studio_id = (os.environ.get("LIGHTNING_STUDIO_ID") or "").strip()
     ssh_key = os.environ.get("LIGHTNING_SSH_PRIVATE_KEY") or ""
     if not studio_id or not ssh_key.strip():
         _log("Missing LIGHTNING_STUDIO_ID or LIGHTNING_SSH_PRIVATE_KEY secret.")
         return 1
 
-    ok, public_url, meta = False, None, "not_attempted"
-    attempts = 3 if sdk_result.startswith("woken") else 2
-    for attempt in range(1, attempts + 1):
-        ok, public_url, meta = _ssh_heartbeat_and_discover(studio_id, ssh_key)
-        if ok:
-            break
-        if attempt < attempts:
-            _log(f"SSH attempt {attempt}/{attempts} failed ({meta}); retrying in 5s...")
-            time.sleep(5)
+    # 2. Dynamic pre-probe jitter (3s - 30s)
+    jitter_s = round(random.uniform(3.0, 30.0), 1)
+    _log(f"Applying dynamic jitter: {jitter_s}s")
+    time.sleep(jitter_s)
+
+    # 3. Fast path: try SSH first (avoids touching OAuth login when Studio is already Running)
+    sdk_result = "not needed (Studio already awake)"
+    ok, public_url, meta = _ssh_heartbeat_and_discover(studio_id, ssh_key)
+
+    # 4. Auto-wake path: only if SSH fails (e.g., after the 4-hour free-tier stop)
     if not ok:
-        _log(f"SSH heartbeat failed ({meta}). Studio may be sleeping (add LIGHTNING_API_KEY secret for auto-wake).")
+        _log(f"Initial SSH failed ({meta}); triggering SDK auto-wake...")
+        woke, sdk_result = _wake_studio_via_sdk()
+        _log(f"SDK auto-wake result: {sdk_result}")
+        if woke:
+            for attempt in range(1, 5):
+                ok, public_url, meta = _ssh_heartbeat_and_discover(studio_id, ssh_key)
+                if ok:
+                    break
+                _log(f"Post-wake SSH attempt {attempt}/4 failed ({meta}); retrying in 8s...")
+                time.sleep(8)
+
+    if not ok:
+        _log(f"Keep-alive failed: sdk={sdk_result} | ssh={meta}")
         _write_summary([
-            "### Lightning AI Keep-Alive",
+            "### Lightning AI Keep-Alive (FAILED)",
             f"- **Jitter:** `{jitter_s}s`",
-            f"- **SDK wake check:** `{sdk_result}`",
-            f"- **SSH heartbeat:** failed (`{meta}`)",
+            f"- **SDK wake:** `{sdk_result}`",
+            f"- **SSH heartbeat:** `{meta}`",
         ])
         return 1
 
@@ -213,11 +298,10 @@ def main() -> int:
 
     http_status = "skipped (no dynamic URL found)"
     if public_url and public_url.startswith("https://"):
-        # Perform 1 to 2 lightly spaced dynamic HTTP pings to keep both tunnel & gateway active
         http_status = _ping_http(public_url)
         _log(f"Dynamic endpoint probe #1: {http_status} (URL masked for public repo safety)")
-        if random.random() < 0.6:
-            pause = round(random.uniform(8.0, 22.0), 1)
+        if random.random() < 0.5:
+            pause = round(random.uniform(8.0, 18.0), 1)
             time.sleep(pause)
             http_status_2 = _ping_http(public_url)
             _log(f"Dynamic endpoint probe #2 (+{pause}s): {http_status_2}")
@@ -227,7 +311,7 @@ def main() -> int:
         "### Lightning AI Keep-Alive",
         f"- **Timestamp (UTC):** `{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}`",
         f"- **Dynamic jitter:** `{jitter_s}s`",
-        f"- **SDK check:** `{sdk_result}`",
+        f"- **SDK wake:** `{sdk_result}`",
         f"- **SSH heartbeat & self-heal:** `{meta}`",
         f"- **Dynamic HTTP probe:** `{http_status}` *(URL masked)*",
     ])
