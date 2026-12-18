@@ -145,7 +145,12 @@ def _wake_studio_via_sdk() -> tuple[bool, str]:
         _export_updated_login(login_path, initial_sha)
 
 
-def _ssh_heartbeat_and_discover(studio_id: str, ssh_key_pem: str) -> tuple[bool, str | None, str]:
+def _ssh_heartbeat_and_discover(
+    studio_id: str,
+    ssh_key_pem: str,
+    *,
+    force_heal: bool = False,
+) -> tuple[bool, str | None, str]:
     """Send a lightweight dynamic heartbeat via SSH, self-heal Hermes, and read live URL."""
     with tempfile.TemporaryDirectory() as tmpdir:
         key_path = Path(tmpdir) / "id_ed25519"
@@ -153,37 +158,38 @@ def _ssh_heartbeat_and_discover(studio_id: str, ssh_key_pem: str) -> tuple[bool,
         key_path.chmod(0o600)
 
         remote = f"s_{studio_id}@ssh.lightning.ai"
-        remote_script = r"""
+        force_flag = "1" if force_heal else "0"
+        remote_script = f"""
 set -e
 export PATH="$HOME/.local/bin:$PATH"
 TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 mkdir -p "$HOME/.hermes"
-printf '%s\n' "$TS" > "$HOME/.hermes/.keepalive_heartbeat"
+printf '%s\\n' "$TS" > "$HOME/.hermes/.keepalive_heartbeat"
 
 GW_OK=0
-CF_OK=0
+TUN_OK=0
 pgrep -f "gateway run" >/dev/null 2>&1 && GW_OK=1 || true
-pgrep -f "cloudflared tunnel" >/dev/null 2>&1 && CF_OK=1 || true
+(pgrep -f "cloudflared tunnel" >/dev/null 2>&1 || pgrep -f "nokey@localhost.run" >/dev/null 2>&1) && TUN_OK=1 || true
 
 HEALED=0
-if [ "$GW_OK" -eq 0 ] || [ "$CF_OK" -eq 0 ]; then
+if [ "{force_flag}" -eq 1 ] || [ "$GW_OK" -eq 0 ] || [ "$TUN_OK" -eq 0 ]; then
   if [ -x "$HOME/start_hermes_remote.sh" ]; then
     bash "$HOME/start_hermes_remote.sh" >/dev/null 2>&1 || true
     HEALED=1
     pgrep -f "gateway run" >/dev/null 2>&1 && GW_OK=1 || true
-    pgrep -f "cloudflared tunnel" >/dev/null 2>&1 && CF_OK=1 || true
+    (pgrep -f "cloudflared tunnel" >/dev/null 2>&1 || pgrep -f "nokey@localhost.run" >/dev/null 2>&1) && TUN_OK=1 || true
   fi
 fi
 
 URL=""
 if [ -f "$HOME/.hermes/current_public_url.txt" ]; then
-  URL=$(head -n 1 "$HOME/.hermes/current_public_url.txt" | tr -d '\r\n')
+  URL=$(head -n 1 "$HOME/.hermes/current_public_url.txt" | tr -d '\\r\\n')
 fi
 
 LOAD=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo "n/a")
-echo "META:gw=${GW_OK}:cf=${CF_OK}:healed=${HEALED}:load=${LOAD}"
+echo "META:gw=${{GW_OK}}:tun=${{TUN_OK}}:healed=${{HEALED}}:load=${{LOAD}}"
 if [ -n "$URL" ]; then
-  echo "URL:${URL}"
+  echo "URL:${{URL}}"
 fi
 """
         cmd = [
@@ -211,7 +217,7 @@ fi
                 input=remote_script,
                 capture_output=True,
                 text=True,
-                timeout=90,
+                timeout=150,
                 check=False,
             )
         except subprocess.TimeoutExpired:
@@ -300,7 +306,17 @@ def main() -> int:
     if public_url and public_url.startswith("https://"):
         http_status = _ping_http(public_url)
         _log(f"Dynamic endpoint probe #1: {http_status} (URL masked for public repo safety)")
-        if random.random() < 0.5:
+        if any(bad in http_status for bad in ("HTTP 530", "HTTP 502", "HTTP 503", "HTTP error")):
+            _log("Endpoint unhealthy (530/502/503); rotating tunnel via start_hermes_remote.sh...")
+            _ssh_heartbeat_and_discover(
+                studio_id,
+                ssh_key,
+                force_heal=True,
+            )
+            time.sleep(5)
+            http_status = _ping_http(public_url)
+            _log(f"Dynamic endpoint probe after heal: {http_status}")
+        elif random.random() < 0.5:
             pause = round(random.uniform(8.0, 18.0), 1)
             time.sleep(pause)
             http_status_2 = _ping_http(public_url)
