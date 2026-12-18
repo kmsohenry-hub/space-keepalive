@@ -168,16 +168,16 @@ printf '%s\\n' "$TS" > "$HOME/.hermes/.keepalive_heartbeat"
 
 GW_OK=0
 TUN_OK=0
-pgrep -f "gateway run" >/dev/null 2>&1 && GW_OK=1 || true
-(pgrep -f "cloudflared tunnel" >/dev/null 2>&1 || pgrep -f "nokey@localhost.run" >/dev/null 2>&1) && TUN_OK=1 || true
+pgrep -f "[g]ateway run" >/dev/null 2>&1 && GW_OK=1 || true
+pgrep -x cloudflared >/dev/null 2>&1 && TUN_OK=1 || true
 
 HEALED=0
 if [ "{force_flag}" -eq 1 ] || [ "$GW_OK" -eq 0 ] || [ "$TUN_OK" -eq 0 ]; then
   if [ -x "$HOME/start_hermes_remote.sh" ]; then
     bash "$HOME/start_hermes_remote.sh" >/dev/null 2>&1 || true
     HEALED=1
-    pgrep -f "gateway run" >/dev/null 2>&1 && GW_OK=1 || true
-    (pgrep -f "cloudflared tunnel" >/dev/null 2>&1 || pgrep -f "nokey@localhost.run" >/dev/null 2>&1) && TUN_OK=1 || true
+    pgrep -f "[g]ateway run" >/dev/null 2>&1 && GW_OK=1 || true
+    pgrep -x cloudflared >/dev/null 2>&1 && TUN_OK=1 || true
   fi
 fi
 
