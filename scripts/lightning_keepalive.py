@@ -190,7 +190,15 @@ def main() -> int:
         _log("Missing LIGHTNING_STUDIO_ID or LIGHTNING_SSH_PRIVATE_KEY secret.")
         return 1
 
-    ok, public_url, meta = _ssh_heartbeat_and_discover(studio_id, ssh_key)
+    ok, public_url, meta = False, None, "not_attempted"
+    attempts = 3 if sdk_result.startswith("woken") else 2
+    for attempt in range(1, attempts + 1):
+        ok, public_url, meta = _ssh_heartbeat_and_discover(studio_id, ssh_key)
+        if ok:
+            break
+        if attempt < attempts:
+            _log(f"SSH attempt {attempt}/{attempts} failed ({meta}); retrying in 5s...")
+            time.sleep(5)
     if not ok:
         _log(f"SSH heartbeat failed ({meta}). Studio may be sleeping (add LIGHTNING_API_KEY secret for auto-wake).")
         _write_summary([
