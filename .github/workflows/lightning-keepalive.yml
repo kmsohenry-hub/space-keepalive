@@ -1,0 +1,44 @@
+name: Lightning AI Dynamic Keep-Alive
+
+on:
+  schedule:
+    # Runs every 5 minutes (well below Lightning AI's ~10 min idle sleep threshold)
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: lightning-ai-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lightning-sdk (only if LIGHTNING_API_KEY is configured)
+        env:
+          LIGHTNING_API_KEY: ${{ secrets.LIGHTNING_API_KEY }}
+        run: |
+          if [ -n "$LIGHTNING_API_KEY" ]; then
+            pip install --quiet lightning-sdk
+          else
+            echo "LIGHTNING_API_KEY not set; skipping lightning-sdk install."
+          fi
+
+      - name: Run dynamic Lightning AI keep-alive probe
+        env:
+          LIGHTNING_SSH_PRIVATE_KEY: ${{ secrets.LIGHTNING_SSH_PRIVATE_KEY }}
+          LIGHTNING_STUDIO_ID: ${{ secrets.LIGHTNING_STUDIO_ID }}
+          LIGHTNING_STUDIO_NAME: ${{ secrets.LIGHTNING_STUDIO_NAME }}
+          LIGHTNING_TEAMSPACE: ${{ secrets.LIGHTNING_TEAMSPACE }}
+          LIGHTNING_API_KEY: ${{ secrets.LIGHTNING_API_KEY }}
+        run: python3 scripts/lightning_keepalive.py
