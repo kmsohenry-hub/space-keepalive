@@ -181,13 +181,19 @@ if [ "{force_flag}" -eq 1 ] || [ "$GW_OK" -eq 0 ] || [ "$TUN_OK" -eq 0 ]; then
   fi
 fi
 
+TMUX_OK=0
+if command -v tmux >/dev/null 2>&1; then
+  tmux has-session -t hermes 2>/dev/null || tmux new-session -d -s hermes 2>/dev/null || true
+  tmux has-session -t hermes 2>/dev/null && TMUX_OK=1 || true
+fi
+
 URL=""
 if [ -f "$HOME/.hermes/current_public_url.txt" ]; then
   URL=$(head -n 1 "$HOME/.hermes/current_public_url.txt" | tr -d '\\r\\n')
 fi
 
 LOAD=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo "n/a")
-echo "META:gw=${{GW_OK}}:tun=${{TUN_OK}}:healed=${{HEALED}}:load=${{LOAD}}"
+echo "META:gw=${{GW_OK}}:tun=${{TUN_OK}}:healed=${{HEALED}}:tmux=${{TMUX_OK}}:load=${{LOAD}}"
 if [ -n "$URL" ]; then
   echo "URL:${{URL}}"
 fi
