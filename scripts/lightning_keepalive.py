@@ -136,6 +136,12 @@ def _wake_studio_via_sdk() -> tuple[bool, str]:
                 try:
                     copy = Studio(name="hermes-studio-sa", teamspace=teamspace, owner=owner)
                     _log(f"Existing copy: {copy.name} status={copy.status}")
+                    if "fail" in str(copy.status).lower():
+                        _log("Copy failed; deleting it and duplicating again...")
+                        copy.delete()
+                        time.sleep(5)
+                        copy = studio.duplicate(name="hermes-studio-sa")
+                        _log(f"Re-duplicated Studio as {copy.name} status={copy.status}")
                 except Exception:
                     copy = studio.duplicate(name="hermes-studio-sa")
                     _log(f"Duplicated Studio as {copy.name} status={copy.status}")
