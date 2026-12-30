@@ -149,7 +149,10 @@ def _wake_studio_via_sdk() -> tuple[bool, str]:
                     if "running" in status_copy.lower():
                         return True, f"service-account copy running -> {status_copy}"
                     if "stopped" in status_copy.lower():
-                        copy.start(machine=Machine.CPU)
+                        try:
+                            copy.start(machine=Machine.CPU)
+                        except Exception as exc:
+                            _log(f"Copy start not ready yet: {type(exc).__name__}: {exc}")
                     time.sleep(10)
                 return False, "copy_wake_timeout"
 
