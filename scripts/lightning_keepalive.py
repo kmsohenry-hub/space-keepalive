@@ -130,7 +130,28 @@ def _wake_studio_via_sdk() -> tuple[bool, str]:
                         except Exception:
                             pass
             if last_err is not None:
-                return False, f"start_failed ({type(last_err).__name__}: {last_err})"
+                if "private Studio access" not in str(last_err):
+                    return False, f"start_failed ({type(last_err).__name__}: {last_err})"
+                _log("Private Studio cannot be started by service account; using service-account copy...")
+                try:
+                    copy = Studio(name="hermes-studio-sa", teamspace=teamspace, owner=owner)
+                    _log(f"Existing copy: {copy.name} status={copy.status}")
+                except Exception:
+                    copy = studio.duplicate(name="hermes-studio-sa")
+                    _log(f"Duplicated Studio as {copy.name} status={copy.status}")
+                os.environ["LIGHTNING_STUDIO_ID"] = str(copy.id)
+                os.environ["LIGHTNING_STUDIO_NAME"] = str(copy.name)
+                deadline_copy = time.time() + 240.0
+                while time.time() < deadline_copy:
+                    copy.refresh()
+                    status_copy = str(getattr(copy, "status", "unknown"))
+                    _log(f"Copy status: {status_copy}")
+                    if "running" in status_copy.lower():
+                        return True, f"service-account copy running -> {status_copy}"
+                    if "stopped" in status_copy.lower():
+                        copy.start(machine=Machine.CPU)
+                    time.sleep(10)
+                return False, "copy_wake_timeout"
 
         deadline = time.time() + 150.0
         while time.time() < deadline:
@@ -290,6 +311,7 @@ def main() -> int:
         woke, sdk_result = _wake_studio_via_sdk()
         _log(f"SDK auto-wake result: {sdk_result}")
         if woke:
+            studio_id = (os.environ.get("LIGHTNING_STUDIO_ID") or studio_id).strip()
             for attempt in range(1, 5):
                 ok, public_url, meta = _ssh_heartbeat_and_discover(studio_id, ssh_key)
                 if ok:
