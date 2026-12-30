@@ -104,7 +104,8 @@ def _wake_studio_via_sdk() -> tuple[bool, str]:
         return False, "error (lightning-sdk not installed)"
 
     try:
-        studio = Studio(name=studio_name, teamspace=teamspace)
+        owner = (os.environ.get("LIGHTNING_ORG") or "kmsohenry-org").strip()
+        studio = Studio(name=studio_name, teamspace=teamspace, owner=owner)
         status = str(getattr(studio, "status", "unknown"))
         _log(f"SDK studio status: {status}")
 
